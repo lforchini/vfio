@@ -1057,6 +1057,20 @@ impl ServerCore {
         })
     }
 
+    pub(crate) fn error_reply(header: Header, error: &Error) -> Header {
+        Header {
+            message_id: header.message_id,
+            command: header.command,
+            flags: HeaderFlags::Error as u32 | HeaderFlags::Reply as u32,
+            message_size: size_of::<Header>() as u32,
+            error: if matches!(error, Error::InvalidInput) {
+                EINVAL as u32
+            } else {
+                0
+            },
+        }
+    }
+
     pub(crate) fn region_info_reply(
         &self,
         header: Header,
@@ -1589,17 +1603,7 @@ impl Server {
 
             if let Err(e) = self.handle_command(backend, &mut stream, header, fds) {
                 error!("Error handling command: {:?}: {e}", header.command);
-                let reply = Header {
-                    message_id: header.message_id,
-                    command: header.command,
-                    flags: HeaderFlags::Error as u32 | HeaderFlags::Reply as u32,
-                    message_size: size_of::<Header>() as u32,
-                    error: if matches!(e, Error::InvalidInput) {
-                        EINVAL as u32
-                    } else {
-                        0
-                    },
-                };
+                let reply = ServerCore::error_reply(header, &e);
                 stream
                     .write_all(reply.as_slice())
                     .map_err(Error::StreamWrite)?;
