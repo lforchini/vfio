@@ -981,12 +981,200 @@ pub struct ServerRegion {
     pub mmap_fd: Option<RawFd>,
 }
 
-pub struct Server {
-    listener: UnixListener,
-    path: Option<PathBuf>,
+pub(crate) struct RegionInfoReply {
+    pub(crate) reply: DeviceGetRegionInfo,
+    pub(crate) cap_data: Vec<u8>,
+    pub(crate) send_cap_data: bool,
+    pub(crate) mmap_fd: Option<RawFd>,
+}
+
+/// Transport-independent device state reusable between the blocking `Server` and a
+/// future Tokio-based async server.
+pub(crate) struct ServerCore {
+    // Configuration for the vfio-user device.
     resettable: bool,
     irqs: Vec<IrqInfo>,
     regions: Vec<ServerRegion>,
+}
+
+impl ServerCore {
+    fn new(resettable: bool, irqs: Vec<IrqInfo>, regions: Vec<ServerRegion>) -> Self {
+        Self {
+            resettable,
+            irqs,
+            regions,
+        }
+    }
+
+    fn device_info_reply(&self, header: Header) -> DeviceGetInfo {
+        DeviceGetInfo {
+            header: Header {
+                message_id: header.message_id,
+                command: Command::DeviceGetInfo as u16,
+                flags: HeaderFlags::Reply as u32,
+                message_size: size_of::<DeviceGetInfo>() as u32,
+                ..Default::default()
+            },
+            argsz: size_of::<DeviceGetInfo>() as u32 - size_of::<Header>() as u32,
+            flags: VFIO_DEVICE_FLAGS_PCI
+                | if self.resettable {
+                    VFIO_DEVICE_FLAGS_RESET
+                } else {
+                    0
+                },
+            num_regions: self.regions.len() as u32,
+            num_irqs: self.irqs.len() as u32,
+        }
+    }
+
+    fn validate_region_index(&self, region: usize) -> Result<(), Error> {
+        if region >= self.regions.len() {
+            return Err(Error::InvalidInput);
+        }
+        Ok(())
+    }
+
+    fn validate_irq_index(&self, index: usize) -> Result<(), Error> {
+        if index >= self.irqs.len() {
+            return Err(Error::InvalidInput);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn irq_info_reply(&self, header: Header, index: u32) -> Result<GetIrqInfo, Error> {
+        self.validate_irq_index(index as usize)?;
+        let irq = &self.irqs[index as usize];
+        Ok(GetIrqInfo {
+            header: Header {
+                message_id: header.message_id,
+                command: Command::GetIrqInfo as u16,
+                flags: HeaderFlags::Reply as u32,
+                message_size: size_of::<GetIrqInfo>() as u32,
+                ..Default::default()
+            },
+            argsz: (size_of::<GetIrqInfo>() - size_of::<Header>()) as u32,
+            index: irq.index,
+            flags: irq.flags,
+            count: irq.count,
+        })
+    }
+
+    pub(crate) fn error_reply(header: Header, error: &Error) -> Header {
+        Header {
+            message_id: header.message_id,
+            command: header.command,
+            flags: HeaderFlags::Error as u32 | HeaderFlags::Reply as u32,
+            message_size: size_of::<Header>() as u32,
+            error: if matches!(error, Error::InvalidInput) {
+                EINVAL as u32
+            } else {
+                0
+            },
+        }
+    }
+
+    pub(crate) fn region_info_reply(
+        &self,
+        header: Header,
+        requested_region_info: vfio_region_info,
+    ) -> Result<RegionInfoReply, Error> {
+        if requested_region_info.index as usize >= self.regions.len() {
+            return Err(Error::InvalidInput);
+        }
+
+        let server_region = &self.regions[requested_region_info.index as usize];
+        let mut region_info = server_region.region_info;
+        let sparse_areas = &server_region.sparse_areas;
+
+        let mut cap_data: Vec<u8> = Vec::new();
+        if !sparse_areas.is_empty() {
+            let cap_header = CapabilityHeader {
+                id: VFIO_REGION_INFO_CAP_SPARSE_MMAP as u16,
+                version: 1,
+                next: 0,
+            };
+            cap_data.extend_from_slice(cap_header.as_slice());
+
+            let sparse = SparseMmapHeader {
+                nr_areas: sparse_areas.len() as u32,
+                reserved: 0,
+            };
+            cap_data.extend_from_slice(sparse.as_slice());
+
+            for sparse_area in sparse_areas {
+                cap_data.extend_from_slice(sparse_area.area.offset.as_slice());
+                cap_data.extend_from_slice(sparse_area.area.size.as_slice());
+            }
+        }
+
+        let send_cap_data = if !cap_data.is_empty() {
+            let full_argsz = (size_of::<vfio_region_info>() + cap_data.len()) as u32;
+            region_info.flags |= VFIO_REGION_INFO_FLAG_CAPS;
+            region_info.argsz = full_argsz;
+            region_info.cap_offset = size_of::<vfio_region_info>() as u32;
+            requested_region_info.argsz >= full_argsz
+        } else {
+            false
+        };
+
+        let message_size = if send_cap_data {
+            (size_of::<DeviceGetRegionInfo>() + cap_data.len()) as u32
+        } else {
+            size_of::<DeviceGetRegionInfo>() as u32
+        };
+
+        let reply = DeviceGetRegionInfo {
+            header: Header {
+                message_id: header.message_id,
+                command: Command::DeviceGetRegionInfo as u16,
+                flags: HeaderFlags::Reply as u32,
+                message_size,
+                ..Default::default()
+            },
+            region_info,
+        };
+
+        Ok(RegionInfoReply {
+            reply,
+            cap_data,
+            send_cap_data,
+            mmap_fd: server_region.mmap_fd,
+        })
+    }
+}
+
+/// Manages the socket path lifecycle. Its `Drop` implementation handles cleanup.
+struct SocketPath(Option<PathBuf>);
+
+impl SocketPath {
+    fn bind(path: &Path) -> Result<(UnixListener, Self), Error> {
+        if path.exists() {
+            return Err(Error::SocketPathExists);
+        }
+        let listener = UnixListener::bind(path).map_err(Error::SocketBind)?;
+        Ok((listener, Self(Some(path.to_path_buf()))))
+    }
+
+    fn none() -> Self {
+        Self(None)
+    }
+}
+
+impl Drop for SocketPath {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+pub struct Server {
+    listener: UnixListener,
+    #[expect(dead_code, reason = "SocketPath's Drop handles socket cleanup")]
+    path: SocketPath,
+    core: ServerCore,
 }
 
 impl Server {
@@ -996,18 +1184,11 @@ impl Server {
         irqs: Vec<IrqInfo>,
         regions: Vec<ServerRegion>,
     ) -> Result<Server, Error> {
-        if path.exists() {
-            return Err(Error::SocketPathExists);
-        }
-
-        let listener = UnixListener::bind(path).map_err(Error::SocketBind)?;
-
+        let (listener, path) = SocketPath::bind(path)?;
         Ok(Server {
             listener,
-            path: Some(path.to_path_buf()),
-            resettable,
-            irqs,
-            regions,
+            path,
+            core: ServerCore::new(resettable, irqs, regions),
         })
     }
 
@@ -1018,13 +1199,10 @@ impl Server {
         regions: Vec<ServerRegion>,
     ) -> Server {
         let listener = UnixListener::from(fd);
-
         Server {
             listener,
-            path: None,
-            resettable,
-            irqs,
-            regions,
+            path: SocketPath::none(),
+            core: ServerCore::new(resettable, irqs, regions),
         }
     }
 
@@ -1199,25 +1377,7 @@ impl Server {
                     .read_exact(&mut cmd.as_mut_slice()[size_of::<Header>()..])
                     .map_err(Error::StreamRead)?;
 
-                let reply = DeviceGetInfo {
-                    header: Header {
-                        message_id: cmd.header.message_id,
-                        command: Command::DeviceGetInfo as u16,
-                        flags: HeaderFlags::Reply as u32,
-                        message_size: size_of::<DeviceGetInfo>() as u32,
-                        ..Default::default()
-                    },
-                    argsz: size_of::<DeviceGetInfo>() as u32 - size_of::<Header>() as u32,
-                    // TODO: Consider non-PCI devices
-                    flags: VFIO_DEVICE_FLAGS_PCI
-                        | if self.resettable {
-                            VFIO_DEVICE_FLAGS_RESET
-                        } else {
-                            0
-                        },
-                    num_regions: self.regions.len() as u32,
-                    num_irqs: self.irqs.len() as u32,
-                };
+                let reply = self.core.device_info_reply(cmd.header);
                 stream
                     .write_all(reply.as_slice())
                     .map_err(Error::StreamWrite)?;
@@ -1235,71 +1395,16 @@ impl Server {
                     .read_exact(&mut cmd.as_mut_slice()[size_of::<Header>()..])
                     .map_err(Error::StreamRead)?;
 
-                if cmd.region_info.index as usize >= self.regions.len() {
-                    return Err(Error::InvalidInput);
-                }
+                let region_reply = self.core.region_info_reply(header, cmd.region_info)?;
 
-                let server_region = &self.regions[cmd.region_info.index as usize];
-                let mut region_info = server_region.region_info;
-                let sparse_areas = &server_region.sparse_areas;
-
-                let mut cap_data: Vec<u8> = Vec::new();
-                if !sparse_areas.is_empty() {
-                    // The structures the client reads the list back through,
-                    // in the order it reads them.
-                    let header = CapabilityHeader {
-                        id: VFIO_REGION_INFO_CAP_SPARSE_MMAP as u16,
-                        version: 1,
-                        next: 0,
-                    };
-                    cap_data.extend_from_slice(header.as_slice());
-
-                    let sparse = SparseMmapHeader {
-                        nr_areas: sparse_areas.len() as u32,
-                        reserved: 0,
-                    };
-                    cap_data.extend_from_slice(sparse.as_slice());
-
-                    for sparse_area in sparse_areas {
-                        cap_data.extend_from_slice(sparse_area.area.offset.as_slice());
-                        cap_data.extend_from_slice(sparse_area.area.size.as_slice());
-                    }
-                }
-
-                let send_cap_data = if !cap_data.is_empty() {
-                    let full_argsz = (size_of::<vfio_region_info>() + cap_data.len()) as u32;
-                    region_info.flags |= VFIO_REGION_INFO_FLAG_CAPS;
-                    region_info.argsz = full_argsz;
-                    region_info.cap_offset = size_of::<vfio_region_info>() as u32;
-                    cmd.region_info.argsz >= full_argsz
-                } else {
-                    false
-                };
-
-                let message_size = if send_cap_data {
-                    (size_of::<DeviceGetRegionInfo>() + cap_data.len()) as u32
-                } else {
-                    size_of::<DeviceGetRegionInfo>() as u32
-                };
-
-                let reply = DeviceGetRegionInfo {
-                    header: Header {
-                        message_id: cmd.header.message_id,
-                        command: Command::DeviceGetRegionInfo as u16,
-                        flags: HeaderFlags::Reply as u32,
-                        message_size,
-                        ..Default::default()
-                    },
-                    region_info,
-                };
-
-                if send_cap_data {
-                    let reply_bytes = reply.as_slice();
-                    let mut buf = Vec::with_capacity(reply_bytes.len() + cap_data.len());
+                if region_reply.send_cap_data {
+                    let reply_bytes = region_reply.reply.as_slice();
+                    let mut buf =
+                        Vec::with_capacity(reply_bytes.len() + region_reply.cap_data.len());
                     buf.extend_from_slice(reply_bytes);
-                    buf.extend_from_slice(&cap_data);
+                    buf.extend_from_slice(&region_reply.cap_data);
 
-                    if let Some(fd) = server_region.mmap_fd {
+                    if let Some(fd) = region_reply.mmap_fd {
                         stream
                             .send_with_fds(&[&buf[..]], &[fd])
                             .map_err(Error::SendWithFd)?;
@@ -1308,7 +1413,7 @@ impl Server {
                     }
                 } else {
                     stream
-                        .write_all(reply.as_slice())
+                        .write_all(region_reply.reply.as_slice())
                         .map_err(Error::StreamWrite)?;
                 }
             }
@@ -1325,25 +1430,7 @@ impl Server {
                     .read_exact(&mut cmd.as_mut_slice()[size_of::<Header>()..])
                     .map_err(Error::StreamRead)?;
 
-                if cmd.index as usize >= self.irqs.len() {
-                    return Err(Error::InvalidInput);
-                }
-
-                let irq = &self.irqs[cmd.index as usize];
-
-                let reply = GetIrqInfo {
-                    header: Header {
-                        message_id: cmd.header.message_id,
-                        command: Command::GetIrqInfo as u16,
-                        flags: HeaderFlags::Reply as u32,
-                        message_size: size_of::<GetIrqInfo>() as u32,
-                        ..Default::default()
-                    },
-                    argsz: (size_of::<GetIrqInfo>() - size_of::<Header>()) as u32,
-                    index: irq.index,
-                    flags: irq.flags,
-                    count: irq.count,
-                };
+                let reply = self.core.irq_info_reply(header, cmd.index)?;
                 stream
                     .write_all(reply.as_slice())
                     .map_err(Error::StreamWrite)?;
@@ -1357,9 +1444,7 @@ impl Server {
                     .read_exact(&mut cmd.as_mut_slice()[size_of::<Header>()..])
                     .map_err(Error::StreamRead)?;
 
-                if cmd.index as usize >= self.irqs.len() {
-                    return Err(Error::InvalidInput);
-                }
+                self.core.validate_irq_index(cmd.index as usize)?;
 
                 if cmd.flags & VFIO_IRQ_SET_DATA_BOOL > 0 {
                     return Err(Error::UnsupportedFeature);
@@ -1399,9 +1484,7 @@ impl Server {
 
                 let (region, offset, count) = (cmd.region, cmd.offset, cmd.count);
 
-                if region as usize >= self.regions.len() {
-                    return Err(Error::InvalidInput);
-                }
+                self.core.validate_region_index(region as usize)?;
 
                 let mut data = vec![0u8; count as usize];
                 backend
@@ -1436,9 +1519,7 @@ impl Server {
 
                 let (region, offset, count) = (cmd.region, cmd.offset, cmd.count);
 
-                if region as usize >= self.regions.len() {
-                    return Err(Error::InvalidInput);
-                }
+                self.core.validate_region_index(region as usize)?;
 
                 let mut data = vec![0u8; count as usize];
                 stream.read_exact(&mut data).map_err(Error::StreamRead)?;
@@ -1525,17 +1606,7 @@ impl Server {
 
             if let Err(e) = self.handle_command(backend, &mut stream, header, fds) {
                 error!("Error handling command: {:?}: {e}", header.command);
-                let reply = Header {
-                    message_id: header.message_id,
-                    command: header.command,
-                    flags: HeaderFlags::Error as u32 | HeaderFlags::Reply as u32,
-                    message_size: size_of::<Header>() as u32,
-                    error: if matches!(e, Error::InvalidInput) {
-                        EINVAL as u32
-                    } else {
-                        0
-                    },
-                };
+                let reply = ServerCore::error_reply(header, &e);
                 stream
                     .write_all(reply.as_slice())
                     .map_err(Error::StreamWrite)?;
@@ -1547,13 +1618,7 @@ impl Server {
 }
 
 impl Drop for Server {
-    fn drop(&mut self) {
-        if let Some(path) = &self.path {
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
+    fn drop(&mut self) {}
 }
 
 #[cfg(test)]
