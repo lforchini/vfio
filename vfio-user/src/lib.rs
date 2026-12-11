@@ -981,6 +981,13 @@ pub struct ServerRegion {
     pub mmap_fd: Option<RawFd>,
 }
 
+pub(crate) struct RegionInfoReply {
+    pub(crate) reply: DeviceGetRegionInfo,
+    pub(crate) cap_data: Vec<u8>,
+    pub(crate) send_cap_data: bool,
+    pub(crate) mmap_fd: Option<RawFd>,
+}
+
 /// Transport-independent device state reusable between sync and async servers.
 pub(crate) struct ServerCore {
     resettable: bool,
@@ -1030,6 +1037,75 @@ impl ServerCore {
             return Err(Error::InvalidInput);
         }
         Ok(())
+    }
+
+    pub(crate) fn region_info_reply(
+        &self,
+        header: Header,
+        requested_region_info: vfio_region_info,
+    ) -> Result<RegionInfoReply, Error> {
+        if requested_region_info.index as usize >= self.regions.len() {
+            return Err(Error::InvalidInput);
+        }
+
+        let server_region = &self.regions[requested_region_info.index as usize];
+        let mut region_info = server_region.region_info;
+        let sparse_areas = &server_region.sparse_areas;
+
+        let mut cap_data: Vec<u8> = Vec::new();
+        if !sparse_areas.is_empty() {
+            let cap_header = CapabilityHeader {
+                id: VFIO_REGION_INFO_CAP_SPARSE_MMAP as u16,
+                version: 1,
+                next: 0,
+            };
+            cap_data.extend_from_slice(cap_header.as_slice());
+
+            let sparse = SparseMmapHeader {
+                nr_areas: sparse_areas.len() as u32,
+                reserved: 0,
+            };
+            cap_data.extend_from_slice(sparse.as_slice());
+
+            for sparse_area in sparse_areas {
+                cap_data.extend_from_slice(sparse_area.area.offset.as_slice());
+                cap_data.extend_from_slice(sparse_area.area.size.as_slice());
+            }
+        }
+
+        let send_cap_data = if !cap_data.is_empty() {
+            let full_argsz = (size_of::<vfio_region_info>() + cap_data.len()) as u32;
+            region_info.flags |= VFIO_REGION_INFO_FLAG_CAPS;
+            region_info.argsz = full_argsz;
+            region_info.cap_offset = size_of::<vfio_region_info>() as u32;
+            requested_region_info.argsz >= full_argsz
+        } else {
+            false
+        };
+
+        let message_size = if send_cap_data {
+            (size_of::<DeviceGetRegionInfo>() + cap_data.len()) as u32
+        } else {
+            size_of::<DeviceGetRegionInfo>() as u32
+        };
+
+        let reply = DeviceGetRegionInfo {
+            header: Header {
+                message_id: header.message_id,
+                command: Command::DeviceGetRegionInfo as u16,
+                flags: HeaderFlags::Reply as u32,
+                message_size,
+                ..Default::default()
+            },
+            region_info,
+        };
+
+        Ok(RegionInfoReply {
+            reply,
+            cap_data,
+            send_cap_data,
+            mmap_fd: server_region.mmap_fd,
+        })
     }
 }
 
@@ -1284,70 +1360,16 @@ impl Server {
                     .read_exact(&mut cmd.as_mut_slice()[size_of::<Header>()..])
                     .map_err(Error::StreamRead)?;
 
-                self.core
-                    .validate_region_index(cmd.region_info.index as usize)?;
+                let region_reply = self.core.region_info_reply(header, cmd.region_info)?;
 
-                let server_region = &self.core.regions[cmd.region_info.index as usize];
-                let mut region_info = server_region.region_info;
-                let sparse_areas = &server_region.sparse_areas;
-
-                let mut cap_data: Vec<u8> = Vec::new();
-                if !sparse_areas.is_empty() {
-                    // The structures the client reads the list back through,
-                    // in the order it reads them.
-                    let header = CapabilityHeader {
-                        id: VFIO_REGION_INFO_CAP_SPARSE_MMAP as u16,
-                        version: 1,
-                        next: 0,
-                    };
-                    cap_data.extend_from_slice(header.as_slice());
-
-                    let sparse = SparseMmapHeader {
-                        nr_areas: sparse_areas.len() as u32,
-                        reserved: 0,
-                    };
-                    cap_data.extend_from_slice(sparse.as_slice());
-
-                    for sparse_area in sparse_areas {
-                        cap_data.extend_from_slice(sparse_area.area.offset.as_slice());
-                        cap_data.extend_from_slice(sparse_area.area.size.as_slice());
-                    }
-                }
-
-                let send_cap_data = if !cap_data.is_empty() {
-                    let full_argsz = (size_of::<vfio_region_info>() + cap_data.len()) as u32;
-                    region_info.flags |= VFIO_REGION_INFO_FLAG_CAPS;
-                    region_info.argsz = full_argsz;
-                    region_info.cap_offset = size_of::<vfio_region_info>() as u32;
-                    cmd.region_info.argsz >= full_argsz
-                } else {
-                    false
-                };
-
-                let message_size = if send_cap_data {
-                    (size_of::<DeviceGetRegionInfo>() + cap_data.len()) as u32
-                } else {
-                    size_of::<DeviceGetRegionInfo>() as u32
-                };
-
-                let reply = DeviceGetRegionInfo {
-                    header: Header {
-                        message_id: cmd.header.message_id,
-                        command: Command::DeviceGetRegionInfo as u16,
-                        flags: HeaderFlags::Reply as u32,
-                        message_size,
-                        ..Default::default()
-                    },
-                    region_info,
-                };
-
-                if send_cap_data {
-                    let reply_bytes = reply.as_slice();
-                    let mut buf = Vec::with_capacity(reply_bytes.len() + cap_data.len());
+                if region_reply.send_cap_data {
+                    let reply_bytes = region_reply.reply.as_slice();
+                    let mut buf =
+                        Vec::with_capacity(reply_bytes.len() + region_reply.cap_data.len());
                     buf.extend_from_slice(reply_bytes);
-                    buf.extend_from_slice(&cap_data);
+                    buf.extend_from_slice(&region_reply.cap_data);
 
-                    if let Some(fd) = server_region.mmap_fd {
+                    if let Some(fd) = region_reply.mmap_fd {
                         stream
                             .send_with_fds(&[&buf[..]], &[fd])
                             .map_err(Error::SendWithFd)?;
@@ -1356,7 +1378,7 @@ impl Server {
                     }
                 } else {
                     stream
-                        .write_all(reply.as_slice())
+                        .write_all(region_reply.reply.as_slice())
                         .map_err(Error::StreamWrite)?;
                 }
             }
