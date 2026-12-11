@@ -988,8 +988,10 @@ pub(crate) struct RegionInfoReply {
     pub(crate) mmap_fd: Option<RawFd>,
 }
 
-/// Transport-independent device state reusable between sync and async servers.
+/// Transport-independent device state reusable between the blocking `Server` and a
+/// future Tokio-based async server.
 pub(crate) struct ServerCore {
+    // Configuration for the vfio-user device.
     resettable: bool,
     irqs: Vec<IrqInfo>,
     regions: Vec<ServerRegion>,
@@ -1141,6 +1143,7 @@ impl ServerCore {
     }
 }
 
+/// Manages the socket path lifecycle. Its `Drop` implementation handles cleanup.
 struct SocketPath(Option<PathBuf>);
 
 impl SocketPath {
