@@ -1039,6 +1039,24 @@ impl ServerCore {
         Ok(())
     }
 
+    pub(crate) fn irq_info_reply(&self, header: Header, index: u32) -> Result<GetIrqInfo, Error> {
+        self.validate_irq_index(index as usize)?;
+        let irq = &self.irqs[index as usize];
+        Ok(GetIrqInfo {
+            header: Header {
+                message_id: header.message_id,
+                command: Command::GetIrqInfo as u16,
+                flags: HeaderFlags::Reply as u32,
+                message_size: size_of::<GetIrqInfo>() as u32,
+                ..Default::default()
+            },
+            argsz: (size_of::<GetIrqInfo>() - size_of::<Header>()) as u32,
+            index: irq.index,
+            flags: irq.flags,
+            count: irq.count,
+        })
+    }
+
     pub(crate) fn region_info_reply(
         &self,
         header: Header,
@@ -1395,23 +1413,7 @@ impl Server {
                     .read_exact(&mut cmd.as_mut_slice()[size_of::<Header>()..])
                     .map_err(Error::StreamRead)?;
 
-                self.core.validate_irq_index(cmd.index as usize)?;
-
-                let irq = &self.core.irqs[cmd.index as usize];
-
-                let reply = GetIrqInfo {
-                    header: Header {
-                        message_id: cmd.header.message_id,
-                        command: Command::GetIrqInfo as u16,
-                        flags: HeaderFlags::Reply as u32,
-                        message_size: size_of::<GetIrqInfo>() as u32,
-                        ..Default::default()
-                    },
-                    argsz: (size_of::<GetIrqInfo>() - size_of::<Header>()) as u32,
-                    index: irq.index,
-                    flags: irq.flags,
-                    count: irq.count,
-                };
+                let reply = self.core.irq_info_reply(header, cmd.index)?;
                 stream
                     .write_all(reply.as_slice())
                     .map_err(Error::StreamWrite)?;
